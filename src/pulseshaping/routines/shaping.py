@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -56,11 +57,17 @@ def run_shape(rig: Rig, ctx: Context, d: Design, iterations: int = 0, avg: int =
     step gives the calibration error e and the next setting is a = -e (refined by a parabola fit
     once three points exist; a step that made a stripe worse is undone).
     """
+    from ..slm.dualmask import StripeCalibration
     ones = np.ones_like(d.amplitude)
     n_steps = 2 * iterations + 2
     w = d.weights
+    # choose the phase of free (unlit / dark) stripes once and keep it fixed: re-choosing it while
+    # the null search moves the amplitude would shift the operating point between iterations
+    phase = d.phase
+    if d.free is not None and isinstance(rig.cal, StripeCalibration) and strategy != "highest":
+        phase = rig.cal.free_phase(d.amplitude, d.phase, d.free)
     ctx.progress(0, "measuring unshaped input")
-    rig.apply_shape(ones, d.phase, w, strategy)
+    rig.apply_shape(ones, phase, w, strategy)
     s_in = rig.spectrum(avg, settle=True)
     i_in = rig.per_stripe(s_in)
     amp = d.amplitude.astype(float).copy()
@@ -73,7 +80,7 @@ def run_shape(rig: Rig, ctx: Context, d: Design, iterations: int = 0, avg: int =
     hist_T: list = []
     for it in range(iterations + 1):
         ctx.progress((2 * it + 1) / n_steps, f"iteration {it}/{iterations}" if iterations else "applying")
-        la, lb = rig.apply_shape(amp, d.phase, w, strategy)
+        la, lb = rig.apply_shape(amp, phase, w, strategy)
         s = rig.spectrum(avg, settle=True)
         o = rig.per_stripe(s)
         want = i_in * d.T if mask_mode else d.target_out
@@ -95,7 +102,7 @@ def run_shape(rig: Rig, ctx: Context, d: Design, iterations: int = 0, avg: int =
         if it == iterations:
             break
         ctx.progress((2 * it + 2) / n_steps, f"iteration {it}: refreshing input")
-        rig.apply_shape(ones, d.phase, w, strategy)
+        rig.apply_shape(ones, phase, w, strategy)
         i_in = rig.per_stripe(rig.spectrum(avg, settle=True))
         valid = i_in > 0.02 * max(i_in.max(), 1e-12)
         T_meas = np.clip(o / np.where(valid, i_in, np.inf), 1e-4, None)
@@ -120,7 +127,9 @@ def run_shape(rig: Rig, ctx: Context, d: Design, iterations: int = 0, avg: int =
                 new[j] = a[-1] + NULL_STEP  # probe
                 continue
             if len(a) >= 3 and np.ptp(a) > 1e-3:
-                k2, k1, _ = np.polyfit(a, t, 2)
+                with warnings.catch_warnings():  # ill-conditioned when the probes are close: handled below
+                    warnings.simplefilter("ignore")
+                    k2, k1, _ = np.polyfit(a, t, 2)
                 e = k1 / (2 * k2) if k2 > 0.2 else (np.polyfit(a, t - a ** 2, 1)[0] / 2)
             else:  # two points, unit curvature: T - a^2 is linear in a with slope 2e
                 e = np.polyfit(a, t - a ** 2, 1)[0] / 2
@@ -133,4 +142,4 @@ def run_shape(rig: Rig, ctx: Context, d: Design, iterations: int = 0, avg: int =
             new = np.where(np.abs(new - best_amp) > 0.15, best_amp, new)
         amp = np.where(dark, np.clip(new, -0.5, 0.5), amp)
     ctx.progress(1, "done")
-    return ShapeRun(amp, d.phase, la, lb, s, o, i_in, rms, open_loop, leak)
+    return ShapeRun(amp, phase, la, lb, s, o, i_in, rms, open_loop, leak)

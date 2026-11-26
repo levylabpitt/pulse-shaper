@@ -150,6 +150,59 @@ class StripeCalibration:
             path[j - 1] = back[j][path[j]]
         return np.clip(np.rint(lv[np.arange(N_PIXELS), path]), 0, MAX_LEVEL).astype(np.uint16)
 
+    FREE_GRID = 64  # phase samples for the free-phase choice
+    FREE_MARGIN = 0.5  # rad: the chosen phase must stay flat this far either side (room for the null search)
+    FREE_RAMP = 6  # stripes over which a free region blends from its lit neighbour's phase
+
+    def _steep_table(self, mask: str) -> np.ndarray:
+        """(640, FREE_GRID): lowest steepness reachable (any 2pi branch) for each phase mod 2pi."""
+        cache = self.__dict__.setdefault("_steep_cache", {})
+        if mask not in cache:
+            levels, curves = (self.levels_a, self.phi_a) if mask == "A" else (self.levels_b, self.phi_b)
+            grid = np.linspace(0, 2 * np.pi, self.FREE_GRID, endpoint=False)
+            table = np.empty((N_PIXELS, grid.size))
+            for g, ph in enumerate(grid):
+                _, steep = self._candidates(np.full(N_PIXELS, ph), levels, curves)
+                table[:, g] = np.nanmin(steep, axis=1)
+            cache[mask] = table
+        return cache[mask]
+
+    def free_phase(self, amplitude: np.ndarray, phase: np.ndarray, free: np.ndarray) -> np.ndarray:
+        """Replace the phase on ``free`` stripes (no transmitted light, phase irrelevant) by one
+        common value per contiguous free region, chosen so both masks sit on the flattest
+        (best calibrated, most stable) part of their curves. Constant within a region: no wraps."""
+        out = np.asarray(phase, float).copy()
+        free = np.asarray(free, bool)
+        if not free.any():
+            return out
+        delta = np.arccos(np.clip(np.asarray(amplitude, float), -1, 1))
+        g = self.FREE_GRID
+        step = 2 * np.pi / g
+        # worst steepness within +-FREE_MARGIN: never park a mask at the end of its range, where a
+        # small amplitude change would flip it to another 2pi branch on the steep part of the curve
+        k = int(np.ceil(self.FREE_MARGIN / step))
+        ta, tb = (np.max([np.roll(t, s, axis=1) for s in range(-k, k + 1)], axis=0)
+                  for t in (self._steep_table("A"), self._steep_table("B")))
+        edges = np.flatnonzero(np.diff(np.concatenate([[0], free.astype(int), [0]])))
+        for start, stop in zip(edges[::2], edges[1::2]):
+            j = np.arange(start, stop)
+            d = np.rint(delta[j] / step).astype(int)[:, None]
+            ia = (d + np.arange(g)[None, :]) % g  # phi_A = p + delta
+            ib = (np.arange(g)[None, :] - d) % g  # phi_B = p - delta
+            cost = ta[j[:, None], ia].sum(axis=0) + tb[j[:, None], ib].sum(axis=0)
+            best = np.argmin(cost) * step
+            out[j] = best
+            # ramp from the neighbouring lit stripes' phase into the chosen value, so the boundary
+            # has no abrupt level step right next to transmitted light
+            r = min(self.FREE_RAMP, (stop - start) // 2)
+            for edge, idx in ((start - 1, np.arange(start, start + r)), (stop, np.arange(stop - 1, stop - 1 - r, -1))):
+                if 0 <= edge < N_PIXELS and r > 0:
+                    pe = phase[edge]
+                    pe = pe - 2 * np.pi * np.round((pe - best) / (2 * np.pi))  # within pi of best
+                    frac = (np.arange(1, r + 1) / (r + 1))
+                    out[idx] = pe + (best - pe) * frac
+        return out
+
     def levels_for(self, phi_a: np.ndarray, phi_b: np.ndarray, wavelengths_nm=None, weights=None,
                    strategy: str = "smooth"):
         """Drive levels (uint16) for target retardances per stripe.
@@ -244,12 +297,15 @@ class PhaseCalibration:
 
 def shape_to_levels(
     amplitude: np.ndarray, phase: np.ndarray, pixel_map: PixelMap, cal: PhaseCalibration | StripeCalibration,
-    weights: np.ndarray | None = None, strategy: str = "smooth",
+    weights: np.ndarray | None = None, strategy: str = "smooth", free: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Target (amplitude -1..1, phase) per strip -> (levels_A, levels_B), each 640 x uint16.
 
-    ``weights``/``strategy`` select the 2pi branches (StripeCalibration only, see levels_for).
+    ``weights``/``strategy`` select the 2pi branches; ``free`` marks stripes whose phase is
+    irrelevant (StripeCalibration only, see levels_for / free_phase).
     """
+    if free is not None and isinstance(cal, StripeCalibration) and strategy != "highest":
+        phase = cal.free_phase(amplitude, phase, free)
     phi_a, phi_b = field_to_masks(amplitude, phase)
     if isinstance(cal, StripeCalibration):
         return cal.levels_for(phi_a, phi_b, weights=weights, strategy=strategy)

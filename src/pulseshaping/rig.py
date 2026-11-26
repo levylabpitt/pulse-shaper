@@ -120,7 +120,8 @@ class Rig:
         self.levels_b[:] = 0
         self.high = {"A": False, "B": False}
 
-    def apply_shape(self, amplitude, phase, weights=None, strategy: str = "smooth") -> tuple[np.ndarray, np.ndarray]:
+    def apply_shape(self, amplitude, phase, weights=None, strategy: str = "smooth",
+                    free=None) -> tuple[np.ndarray, np.ndarray]:
         """Amplitude (-1..1) + phase (rad) per stripe through the active calibration.
 
         ``weights``/``strategy``: 2pi-branch choice, see StripeCalibration.levels_for."""
@@ -130,7 +131,7 @@ class Rig:
             mode_high = self.cal.meta.get("mode", "LO") == "HI"
             if self.high[m] != mode_high:
                 self.set_mode(m, mode_high)
-        la, lb = shape_to_levels(np.clip(amplitude, -1, 1), phase, self.pixelmap, self.cal, weights, strategy)
+        la, lb = shape_to_levels(np.clip(amplitude, -1, 1), phase, self.pixelmap, self.cal, weights, strategy, free)
         self.set_levels(la, lb)
         return la, lb
 

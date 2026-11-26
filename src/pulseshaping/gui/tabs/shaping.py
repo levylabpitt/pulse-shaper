@@ -319,7 +319,7 @@ class ShapingTab(QWidget):
         # levels
         if self.sys.cal is not None:
             try:
-                la, lb = shape_to_levels(d.amplitude, d.phase, pm, self.sys.cal, d.weights)
+                la, lb = shape_to_levels(d.amplitude, d.phase, pm, self.sys.cal, d.weights, free=d.free)
                 edges = np.arange(N_PIXELS + 1) - 0.5
                 self.l_a.setData(edges, la)
                 self.l_b.setData(edges, lb)

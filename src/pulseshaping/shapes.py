@@ -161,6 +161,7 @@ class Design:
     warnings: list[str]
     lit: np.ndarray  # stripes carrying transmitted light (phase matters there)
     weights: np.ndarray | None = None  # per-stripe importance for the 2pi-branch choice
+    free: np.ndarray | None = None  # stripes whose phase is irrelevant (no transmitted light)
 
 
 def design(spec: ShapeSpec, stripe_wl: np.ndarray, input_per_stripe: np.ndarray | None = None,
@@ -216,6 +217,13 @@ def design(spec: ShapeSpec, stripe_wl: np.ndarray, input_per_stripe: np.ndarray 
     if not np.all(np.isfinite(phase)):
         warnings.append("Phase formula gave non-finite values; set to 0 there")
         phase = np.nan_to_num(phase)
+    # where no light is transmitted (dark target, or no input light) the phase is irrelevant: mark
+    # those stripes free, so the level computation can pick a phase that keeps both masks on the
+    # flat, well-calibrated part of their curves without wraps (see StripeCalibration.free_phase)
+    care = T > DONT_CARE_T
+    if input_per_stripe is not None:
+        care &= input_per_stripe > 0.01 * max(input_per_stripe.max(), 1e-12)
+    free = ~care
     slope = np.zeros(n)
     slope[1:] = np.abs(np.diff(phase))
     # stripes that carry transmitted light: the phase only matters there
@@ -229,7 +237,7 @@ def design(spec: ShapeSpec, stripe_wl: np.ndarray, input_per_stripe: np.ndarray 
         warnings.append(f"Phase slope up to {worst:.2f} rad/stripe: expect light loss (> {SLOPE_WARN} rad/stripe)")
     predicted = None if input_per_stripe is None else input_per_stripe * T
     weights = branch_weights(T, band, input_per_stripe)
-    return Design(band, profile, T, np.sqrt(T), phase, predicted, target_out, k, slope, warnings, lit, weights)
+    return Design(band, profile, T, np.sqrt(T), phase, predicted, target_out, k, slope, warnings, lit, weights, free)
 
 
 def branch_weights(T: np.ndarray, band: np.ndarray, input_per_stripe: np.ndarray | None = None) -> np.ndarray:
@@ -240,6 +248,9 @@ def branch_weights(T: np.ndarray, band: np.ndarray, input_per_stripe: np.ndarray
     else:
         light = band
     return 0.03 + light * (1.0 + 3.0 * (1.0 - np.clip(T, 0, 1)))
+
+
+DONT_CARE_T = 0.01  # stripes transmitting less than this carry no phase information
 
 
 def time_window_fs(stripe_wl: np.ndarray, band: np.ndarray) -> float:
