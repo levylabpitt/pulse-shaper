@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QObject, QThread, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, Signal
 
 from ..rig import Cancelled, Context, Rig
 from ..slm import CAL_DIR, PixelMap, StripeCalibration
@@ -26,6 +26,7 @@ from ..slm import CAL_DIR, PixelMap, StripeCalibration
 log = logging.getLogger("pulseshaping")
 
 PROJECT_DIR = Path(__file__).resolve().parents[3]
+DISPLAY_HZ = 20  # max rate at which live spectra are pushed to the plots
 DATA_DIR = PROJECT_DIR / "data"
 
 
@@ -260,6 +261,10 @@ class System(QObject):
         self.slm_since: datetime | None = None
 
         self.hw.spectrum.connect(self._on_spectrum)
+        self._fresh = False
+        self._display = QTimer(self)
+        self._display.timeout.connect(self._emit_latest)
+        self._display.start(int(1000 / DISPLAY_HZ))
         self.hw.state.connect(self._on_state)
         self.hw.job_started.connect(self._on_started)
         self.hw.job_finished.connect(self._on_finished)
@@ -374,8 +379,15 @@ class System(QObject):
     # -- signal handlers ------------------------------------------------------------------
 
     def _on_spectrum(self, wl, s, t) -> None:
+        # only store: the display timer emits the newest spectrum at <= DISPLAY_HZ, so a slow
+        # redraw drops stale frames instead of building up a growing backlog
         self.wl, self.last, self.last_time = wl, s, t
-        self.spectrum.emit(wl, s)
+        self._fresh = True
+
+    def _emit_latest(self) -> None:
+        if self._fresh:
+            self._fresh = False
+            self.spectrum.emit(self.wl, self.last)
 
     def _on_state(self, st: dict) -> None:
         if st.get("slm") and self.slm_since is None:

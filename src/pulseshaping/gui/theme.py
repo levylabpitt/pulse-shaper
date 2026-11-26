@@ -139,4 +139,6 @@ def apply(app) -> None:
     app.setFont(f)
     icons = (Path(__file__).with_name("icons")).as_posix()
     app.setStyleSheet(STYLESHEET.replace("ICONS", icons))
-    pg.setConfigOptions(antialias=True, background=PLOT_BG, foreground=PLOT_FG)
+    # no antialiasing: a noisy trace filling the plot (weak signal) takes ~2 s per redraw with it,
+    # ~40 ms without, and thin traces look practically the same
+    pg.setConfigOptions(antialias=False, background=PLOT_BG, foreground=PLOT_FG)

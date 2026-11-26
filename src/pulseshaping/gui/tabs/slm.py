@@ -42,6 +42,8 @@ class SLMTab(QWidget):
 
         self.live_plot, self.live_top = stripe_plot("Live spectrum")
         self.live_curve = self.live_plot.plot(pen=PEN["live"])
+        self.live_curve.setClipToView(True)
+        self.live_curve.setDownsampling(auto=True, method="peak")
         self.ref_curve = self.live_plot.plot(pen=PEN["ref"])
 
         split = QSplitter(Qt.Vertical)

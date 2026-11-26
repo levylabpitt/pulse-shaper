@@ -37,6 +37,8 @@ class SpectrumTab(QWidget):
         self.plot, self.top = stripe_plot()
         add_legend(self.plot)
         self.curve = self.plot.plot(pen=PEN["live"], name="live")
+        self.curve.setClipToView(True)
+        self.curve.setDownsampling(auto=True, method="peak")
         self.ref_curve = self.plot.plot(pen=PEN["ref"], name="reference")
         self.sat_text = pg.TextItem("", color=theme.ERROR, anchor=(0, 0))
         self.plot.addItem(self.sat_text, ignoreBounds=True)
