@@ -201,8 +201,8 @@ class CalibrationTab(QWidget):
         self.ph_btn.setEnabled(ready and self.sys.pixelmap is not None)
         self.ver_btn.setEnabled(ready and self.sys.cal is not None and self.sys.pixelmap is not None)
         mins = self.sys.slm_minutes()
-        self.warm_note.setText(f"SLM on for {mins:.0f} min: wait for 30 min warm-up for a stable calibration."
-                               if mins is not None and mins < 30 else "")
+        self.warm_note.setText(f"SLM connected {mins:.0f} min ago: calibrate only once it has been powered on "
+                               f"for 30 min (stable temperature)." if mins is not None and mins < 30 else "")
 
     def _on_cal(self) -> None:
         pm = self.sys.pixelmap

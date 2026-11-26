@@ -26,6 +26,11 @@ from .slm.dualmask import MAX_LEVEL, N_PIXELS, PhaseCalibration
 TRUE_PIXELMAP = (1011.0, -0.738, 0.0)  # wl = c0 + c1 * stripe
 TRUE_SCALE = {"A": 0.932, "B": 0.943}  # s(lambda) = k * 633 / lambda
 EXTINCTION = 0.015
+LEVEL_ERR = 12.0  # counts: stripe-to-stripe non-uniformity (matters where the curve is steep)
+LEVEL_JITTER = 2.0  # counts: frame-to-frame LC jitter
+FRINGE = 0.15  # fraction of each stripe on either side taken by the fringing-field transition
+TAU_UP = 0.08  # s: LC relaxation when the retardance increases (voltage drops: slow)
+TAU_DOWN = 0.03  # s: when the retardance decreases (voltage rises: fast)
 DARK_LEVEL = 3490.0
 FRAME_WORDS = 3694
 ACTIVE = slice(32, 3685)
@@ -60,30 +65,57 @@ class SimWorld:
         lo, hi = PhaseCalibration.from_factory("LO"), PhaseCalibration.from_factory("HI")
         self.curves = {("A", False): lo.phi_a, ("B", False): lo.phi_b,
                        ("A", True): hi.phi_a, ("B", True): hi.phi_b}
+        # imperfections: per-stripe level offsets, thin-film ripple in the retardance (~25 nm period at 800 nm)
+        self.level_err = {m: self.rng.normal(0, LEVEL_ERR, N_PIXELS) for m in "AB"}
+        self.prev_phi = {"A": None, "B": None}
+        self.t_change = {"A": 0.0, "B": 0.0}
+        nu = 299.792458 / self.stripe_wl
+        self.ripple = {"A": 0.08 * np.sin(2 * np.pi * nu / 0.0117),
+                       "B": 0.08 * np.sin(2 * np.pi * nu / 0.0117 + 1.0)}
         # spectrometer pixel -> stripe coordinate (stripe_wl decreasing)
         self.pix_stripe = np.interp(self.wl, self.stripe_wl[::-1], np.arange(N_PIXELS)[::-1].astype(float),
                                     left=np.nan, right=np.nan)
 
-    def retardance(self, mask: str) -> np.ndarray:
+    def retardance(self, mask: str, jitter: bool = False) -> np.ndarray:
         if self.connected_slm:
             curve, lv = self.curves[(mask, self.high[mask])], np.clip(self.levels[mask], 0, MAX_LEVEL)
+            lv = lv + self.level_err[mask]  # stripe-to-stripe non-uniformity of the LC response
+            if jitter:
+                lv = lv + self.rng.normal(0, LEVEL_JITTER, N_PIXELS)
         else:  # unpowered SLM = no voltage
             curve, lv = self.curves[(mask, False)], np.zeros(N_PIXELS)
-        return np.interp(lv, np.arange(4096), curve) * TRUE_SCALE[mask] * 633.0 / self.stripe_wl
+        phi = np.interp(np.clip(lv, 0, MAX_LEVEL), np.arange(4096), curve) * TRUE_SCALE[mask] * 633.0 / self.stripe_wl
+        phi = phi + self.ripple[mask]
+        old, t_change = self.prev_phi[mask], self.t_change[mask]
+        if old is not None:  # LC still relaxing towards the new state
+            dt = time.monotonic() - t_change
+            tau = np.where(phi > old, TAU_UP, TAU_DOWN)
+            phi = phi + (old - phi) * np.exp(-dt / tau)
+        return phi
+
+    def mark_change(self, mask: str) -> None:
+        """Call before changing a mask: remember its current (possibly still relaxing) retardance."""
+        self.prev_phi[mask] = self.retardance(mask)
+        self.t_change[mask] = time.monotonic()
 
     def transmission(self) -> np.ndarray:
         """Per spectrometer pixel, for the current SLM state."""
-        pa, pb = self.retardance("A"), self.retardance("B")
-        t_stripe = (1 - EXTINCTION) * np.cos(0.5 * (pa - pb)) ** 2 + EXTINCTION
-        # steep steps in the transmitted field's phase diffract light out of the shaper
-        # (use arg E, not (pa+pb)/2: a 2pi wrap in one mask leaves E unchanged)
-        field = 0.5 * (np.exp(1j * pa) + np.exp(1j * pb))
-        step = np.angle(field[1:] * np.conj(field[:-1]))
-        step = np.where(np.abs(field[1:] * field[:-1]) > 1e-3, step, 0.0)
-        loss = np.ones(N_PIXELS)
-        loss[1:] *= 1 - 0.12 * np.clip(np.abs(step) / np.pi, 0, 1) ** 2
-        loss[:-1] *= 1 - 0.12 * np.clip(np.abs(step) / np.pi, 0, 1) ** 2
-        t_stripe = t_stripe * loss
+        pa, pb = self.retardance("A", jitter=True), self.retardance("B", jitter=True)
+        # field per stripe: core + fringing zones towards each neighbour, where the retardance
+        # passes through the values in between (mean of exp(i(a + s*d)) over s in [0, 1])
+        core = 0.5 * (np.exp(1j * pa) + np.exp(1j * pb))
+
+        def ramp(a, d):
+            small = np.abs(d) < 1e-6
+            return np.exp(1j * a) * np.where(small, 1.0, (np.exp(1j * d) - 1) / np.where(small, 1, 1j * d))
+
+        edge = 0.5 * (ramp(pa[:-1], np.diff(pa)) + ramp(pb[:-1], np.diff(pb)))  # zone between j and j+1
+        field = (1 - 2 * FRINGE) * core
+        field[:-1] += FRINGE * edge
+        field[1:] += FRINGE * edge
+        field[0] += FRINGE * core[0]
+        field[-1] += FRINGE * core[-1]
+        t_stripe = (1 - EXTINCTION) * np.abs(field) ** 2 + EXTINCTION
         idx = np.clip(np.floor(np.nan_to_num(self.pix_stripe, nan=-1) + 0.5).astype(int), 0, N_PIXELS - 1)
         t = t_stripe[idx]
         return np.where(np.isnan(self.pix_stripe), 1.0, t)
@@ -167,6 +199,7 @@ class SimSLM:
     def init(self) -> None:
         with self.world.lock:
             for m in "AB":
+                self.world.mark_change(m)
                 self.world.levels[m] = np.zeros(N_PIXELS)
                 self.world.high[m] = False
 
@@ -188,6 +221,7 @@ class SimSLM:
 
     def set_high_voltage(self, display: str, high: bool = True) -> None:
         with self.world.lock:
+            self.world.mark_change(display.upper())
             self.world.high[display.upper()] = bool(high)
 
     def is_high_voltage(self, display: str) -> bool:
@@ -200,10 +234,12 @@ class SimSLM:
         if not 0 <= value <= MAX_LEVEL:
             raise ValueError(f"level must be in 0..{MAX_LEVEL}")
         with self.world.lock:
+            self.world.mark_change(display.upper())
             self.world.levels[display.upper()][:] = value
 
     def direct_stripe(self, display: str, stripe: int, value: int) -> None:
         with self.world.lock:
+            self.world.mark_change(display.upper())
             self.world.levels[display.upper()][int(stripe)] = value
 
     def direct_pattern(self, display: str, values) -> None:
@@ -212,6 +248,7 @@ class SimSLM:
             raise ValueError("need 640 values in 0..4095")
         time.sleep(0.002)
         with self.world.lock:
+            self.world.mark_change(display.upper())
             self.world.levels[display.upper()] = np.rint(v)
 
     def set_levels(self, levels_a, levels_b) -> None:

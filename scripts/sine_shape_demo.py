@@ -47,7 +47,7 @@ def main():
         info["dnu_THz"] = 1e3 * (nu.max() - nu.min()) / args.periods
         return (1 + args.depth * np.cos(2 * np.pi * args.periods * x + args.phase)) / (1 + args.depth)
 
-    out = Path(__file__).resolve().parents[1] / "data" / "sine_shape" / datetime.now().strftime("%Y%m%d_%H%M%S")
+    out = Path(__file__).resolve().parents[1] / "data" / "sine_shape" / (datetime.now().strftime("%Y%m%d_%H%M%S") + ("_sim" if args.sim else ""))
     out.mkdir(parents=True, exist_ok=True)
     r = shape_spectrum(target, exposure_ms=args.exposure, avg=args.avg, iters=args.iters,
                        leave_on=not args.no_show, sim=args.sim)

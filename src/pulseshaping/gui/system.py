@@ -29,8 +29,11 @@ PROJECT_DIR = Path(__file__).resolve().parents[3]
 DATA_DIR = PROJECT_DIR / "data"
 
 
+SIM_SESSION = False  # set by System(sim=True): simulated sessions save to data/<date>_sim
+
+
 def session_dir() -> Path:
-    d = DATA_DIR / datetime.now().strftime("%Y%m%d")
+    d = DATA_DIR / (datetime.now().strftime("%Y%m%d") + ("_sim" if SIM_SESSION else ""))
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -238,6 +241,8 @@ class System(QObject):
 
     def __init__(self, sim: bool = False):
         super().__init__()
+        global SIM_SESSION
+        SIM_SESSION = sim
         self.sim = sim
         self.hw = HardwareThread(sim)
         self.state: dict = {"spec": False, "slm": False, "sim": sim}

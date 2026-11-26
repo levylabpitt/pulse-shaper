@@ -35,7 +35,7 @@ def main() -> None:
     ap.add_argument("--sim", action="store_true", help="simulated instruments")
     args = ap.parse_args()
 
-    out = Path(__file__).resolve().parents[1] / "data" / "system_test" / datetime.now().strftime("%Y%m%d_%H%M%S")
+    out = Path(__file__).resolve().parents[1] / "data" / "system_test" / (datetime.now().strftime("%Y%m%d_%H%M%S") + ("_sim" if args.sim else ""))
     out.mkdir(parents=True, exist_ok=True)
     ctx = Context()
 

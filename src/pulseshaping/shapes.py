@@ -160,6 +160,7 @@ class Design:
     slope: np.ndarray  # |dphi| per stripe (rad)
     warnings: list[str]
     lit: np.ndarray  # stripes carrying transmitted light (phase matters there)
+    weights: np.ndarray | None = None  # per-stripe importance for the 2pi-branch choice
 
 
 def design(spec: ShapeSpec, stripe_wl: np.ndarray, input_per_stripe: np.ndarray | None = None,
@@ -227,7 +228,18 @@ def design(spec: ShapeSpec, stripe_wl: np.ndarray, input_per_stripe: np.ndarray 
     elif worst > SLOPE_WARN:
         warnings.append(f"Phase slope up to {worst:.2f} rad/stripe: expect light loss (> {SLOPE_WARN} rad/stripe)")
     predicted = None if input_per_stripe is None else input_per_stripe * T
-    return Design(band, profile, T, np.sqrt(T), phase, predicted, target_out, k, slope, warnings, lit)
+    weights = branch_weights(T, band, input_per_stripe)
+    return Design(band, profile, T, np.sqrt(T), phase, predicted, target_out, k, slope, warnings, lit, weights)
+
+
+def branch_weights(T: np.ndarray, band: np.ndarray, input_per_stripe: np.ndarray | None = None) -> np.ndarray:
+    """Per-stripe importance for choosing 2pi branches: where light arrives, and most where the
+    target is dark (calibration errors and wrap leaks show up as light that should not be there)."""
+    if input_per_stripe is not None:
+        light = input_per_stripe > 0.02 * max(input_per_stripe.max(), 1e-12)
+    else:
+        light = band
+    return 0.03 + light * (1.0 + 3.0 * (1.0 - np.clip(T, 0, 1)))
 
 
 def time_window_fs(stripe_wl: np.ndarray, band: np.ndarray) -> float:

@@ -37,13 +37,15 @@ def masks_to_field(phi_a: np.ndarray, phi_b: np.ndarray, crossed: bool = False) 
 
 
 def field_to_masks(amplitude: np.ndarray, phase: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Mask retardances (rad) giving ``amplitude`` (0..1) and ``phase`` (rad), parallel polarizers.
+    """Mask retardances (rad) giving ``amplitude`` (-1..1) and ``phase`` (rad), parallel polarizers.
 
-    phiA = phase + arccos(amplitude), phiB = phase - arccos(amplitude).
+    phiA = phase + arccos(amplitude), phiB = phase - arccos(amplitude). A negative
+    amplitude is the same field with an extra pi phase (mask difference past pi);
+    the closed loop uses it to null dark stripes from either side.
     Results are wrapped to [0, 2pi); the caller adds 2pi multiples if the
-    calibrated range needs it (see :meth:`PhaseCalibration.levels_for`).
+    calibrated range needs it (see :meth:`StripeCalibration.levels_for`).
     """
-    amplitude = np.clip(np.asarray(amplitude, dtype=float), 0.0, 1.0)
+    amplitude = np.clip(np.asarray(amplitude, dtype=float), -1.0, 1.0)
     delta = np.arccos(amplitude)
     phase = np.asarray(phase, dtype=float)
     return np.mod(phase + delta, 2 * np.pi), np.mod(phase - delta, 2 * np.pi)
@@ -87,24 +89,81 @@ class StripeCalibration:
     phi_b: np.ndarray  # (640, Mb)
     meta: dict = field(default_factory=dict)
 
+    # cost weights for the smooth branch choice (see _level_smooth)
+    STEEP_COST = 0.05  # per stripe, x (local |dphi/dlevel| / typical mid-range slope)
+    JUMP_COST = 1.0  # per neighbour pair, x (level jump / 1000)^2
+
     @staticmethod
-    def _level(target: np.ndarray, levels: np.ndarray, curves: np.ndarray) -> np.ndarray:
+    def _candidates(target: np.ndarray, levels: np.ndarray, curves: np.ndarray):
+        """All 2pi branches of each stripe's target within its calibrated range.
+
+        Returns (levels, steepness) arrays of shape (640, K), padded with NaN.
+        """
         two_pi = 2 * np.pi
-        out = np.empty(N_PIXELS)
+        cand_l, cand_s = [], []
         for j in range(N_PIXELS):
             c = curves[j]
             lo, hi = c.min(), c.max()
             if hi - lo < two_pi:
                 raise ValueError(f"stripe {j}: calibrated range {hi - lo:.2f} rad < 2pi")
-            # smallest retardance >= lo  ->  highest usable level (faster, more stable LC)
-            t = target[j] + two_pi * np.ceil((lo - target[j]) / two_pi)
-            out[j] = np.interp(t, c[::-1], levels[::-1])
-        return np.clip(np.rint(out), 0, MAX_LEVEL).astype(np.uint16)
+            t0 = target[j] + two_pi * np.ceil((lo - target[j]) / two_pi)
+            vals = t0 + two_pi * np.arange(int((hi - t0) // two_pi) + 1)
+            lv = np.interp(vals, c[::-1], levels[::-1])
+            slope = np.abs(np.gradient(c, levels))
+            mid = (levels >= 1000) & (levels <= 3000)
+            ref = np.median(slope[mid]) if mid.any() else np.median(slope)
+            cand_l.append(lv)
+            cand_s.append(np.interp(lv, levels, slope) / max(ref, 1e-12))
+        k = max(len(x) for x in cand_l)
+        pad = lambda rows: np.array([np.pad(r, (0, k - len(r)), constant_values=np.nan) for r in rows])
+        return pad(cand_l), pad(cand_s)
 
-    def levels_for(self, phi_a: np.ndarray, phi_b: np.ndarray, wavelengths_nm=None):
-        """Drive levels (uint16) for target retardances per stripe (wavelengths unused)."""
-        return (self._level(np.asarray(phi_a, float), self.levels_a, self.phi_a),
-                self._level(np.asarray(phi_b, float), self.levels_b, self.phi_b))
+    @classmethod
+    def _level_highest(cls, target, levels, curves) -> np.ndarray:
+        """Smallest retardance >= the curve minimum, i.e. the highest usable level, per stripe."""
+        lv, _ = cls._candidates(target, levels, curves)
+        return np.clip(np.rint(lv[:, 0]), 0, MAX_LEVEL).astype(np.uint16)
+
+    @classmethod
+    def _level_smooth(cls, target, levels, curves, weights) -> np.ndarray:
+        """Pick each stripe's 2pi branch to minimise (steepness + level jumps), weighted per stripe.
+
+        Steep parts of the curve (low levels) amplify calibration and LC errors; big level
+        jumps between neighbours (2pi wraps) create fringing-field leaks. Exact minimum by
+        dynamic programming over the stripes (Viterbi, <= ~4 branches per stripe).
+        """
+        lv, steep = cls._candidates(target, levels, curves)
+        w = np.ones(N_PIXELS) if weights is None else np.asarray(weights, float)
+        unary = np.where(np.isnan(lv), np.inf, cls.STEEP_COST * w[:, None] * np.nan_to_num(steep))
+        cost = unary[0].copy()
+        back = np.zeros(lv.shape, dtype=int)
+        for j in range(1, N_PIXELS):
+            wp = max(w[j], w[j - 1])
+            jump = (lv[j][:, None] - lv[j - 1][None, :]) / 1000.0  # [cur, prev]
+            pair = cls.JUMP_COST * wp * np.nan_to_num(jump, nan=1e6) ** 2
+            tot = cost[None, :] + pair
+            back[j] = np.argmin(tot, axis=1)
+            cost = unary[j] + tot[np.arange(lv.shape[1]), back[j]]
+        path = np.empty(N_PIXELS, dtype=int)
+        path[-1] = int(np.argmin(cost))
+        for j in range(N_PIXELS - 1, 0, -1):
+            path[j - 1] = back[j][path[j]]
+        return np.clip(np.rint(lv[np.arange(N_PIXELS), path]), 0, MAX_LEVEL).astype(np.uint16)
+
+    def levels_for(self, phi_a: np.ndarray, phi_b: np.ndarray, wavelengths_nm=None, weights=None,
+                   strategy: str = "smooth"):
+        """Drive levels (uint16) for target retardances per stripe.
+
+        ``strategy``: "smooth" (default) picks 2pi branches that avoid steep curve regions and
+        level jumps where ``weights`` (per-stripe importance, e.g. light x darkness) is high;
+        "highest" always takes the highest usable level (the original behaviour).
+        """
+        pa, pb = np.asarray(phi_a, float), np.asarray(phi_b, float)
+        if strategy == "highest":
+            return (self._level_highest(pa, self.levels_a, self.phi_a),
+                    self._level_highest(pb, self.levels_b, self.phi_b))
+        return (self._level_smooth(pa, self.levels_a, self.phi_a, weights),
+                self._level_smooth(pb, self.levels_b, self.phi_b, weights))
 
     def phase_of(self, levels_a: np.ndarray, levels_b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Inverse: retardances (rad) produced by given per-stripe levels."""
@@ -184,8 +243,14 @@ class PhaseCalibration:
 
 
 def shape_to_levels(
-    amplitude: np.ndarray, phase: np.ndarray, pixel_map: PixelMap, cal: PhaseCalibration | StripeCalibration
+    amplitude: np.ndarray, phase: np.ndarray, pixel_map: PixelMap, cal: PhaseCalibration | StripeCalibration,
+    weights: np.ndarray | None = None, strategy: str = "smooth",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Target (amplitude, phase) per strip -> (levels_A, levels_B), each 640 x uint16."""
+    """Target (amplitude -1..1, phase) per strip -> (levels_A, levels_B), each 640 x uint16.
+
+    ``weights``/``strategy`` select the 2pi branches (StripeCalibration only, see levels_for).
+    """
     phi_a, phi_b = field_to_masks(amplitude, phase)
+    if isinstance(cal, StripeCalibration):
+        return cal.levels_for(phi_a, phi_b, weights=weights, strategy=strategy)
     return cal.levels_for(phi_a, phi_b, pixel_map.wavelength())

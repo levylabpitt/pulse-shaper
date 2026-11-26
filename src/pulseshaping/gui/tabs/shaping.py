@@ -319,7 +319,7 @@ class ShapingTab(QWidget):
         # levels
         if self.sys.cal is not None:
             try:
-                la, lb = shape_to_levels(d.amplitude, d.phase, pm, self.sys.cal)
+                la, lb = shape_to_levels(d.amplitude, d.phase, pm, self.sys.cal, d.weights)
                 edges = np.arange(N_PIXELS + 1) - 0.5
                 self.l_a.setData(edges, la)
                 self.l_b.setData(edges, lb)
@@ -432,6 +432,9 @@ class ShapingTab(QWidget):
             {"shape": spec.to_dict(), "iterations": iterations, "rms": res.rms,
              "calibration": str(self.sys.cal_path), "pixelmap": list(pm.coeffs)}, indent=2))
         txt = f"rms {res.rms[0]:.3f}" + (f" → {res.rms[-1]:.3f} after {iterations} iterations" if iterations else "")
+        leak = [x for x in res.dark_leak if np.isfinite(x)]
+        if leak:
+            txt += f"; dark leak {leak[0]:.3f}" + (f" → {leak[-1]:.3f}" if iterations else "")
         self.result.setText(f"{'Optimized' if iterations else 'Applied'}: {txt}. Saved {base.name}")
         log.info("%s shape '%s' (%s): %s", "Optimized" if iterations else "Applied", spec.preset, spec.mode, txt)
 

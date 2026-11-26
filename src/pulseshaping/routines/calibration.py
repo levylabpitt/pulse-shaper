@@ -7,6 +7,7 @@ Live partial results go out through ``ctx.data`` (names documented per routine).
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 
 import numpy as np
@@ -15,6 +16,7 @@ from ..rig import Context, Rig
 from ..slm.dualmask import N_PIXELS, PhaseCalibration, PixelMap, StripeCalibration
 
 REF_EVERY = 10  # phase sweep: fresh reference every N levels (the source drifts)
+REF_SETTLE_S = 1.0  # extra LC settling after a reference (mode switch + large level jump)
 
 
 # -- 1. checks ------------------------------------------------------------------------------
@@ -188,14 +190,20 @@ def phase_calibration(rig: Rig, ctx: Context, mode: str = "LO", step: float = 0.
             return s
 
         refs, refs_i, data = [reference()], [0], []
+        after_ref = True
         for i, lv in enumerate(levels):
             ctx.progress((mi + i / len(levels)) / 2, f"mask {mask}: level {lv} ({i + 1}/{len(levels)})")
             if i and i % REF_EVERY == 0:
                 refs.append(reference())
                 refs_i.append(i)
+                after_ref = True
             full_other = np.full(N_PIXELS, 4095)
             full_mask = np.full(N_PIXELS, lv)
             rig.set_levels(*((full_mask, full_other) if mask == "A" else (full_other, full_mask)))
+            if after_ref:  # the jump back from HIGH/4095 needs longer than the usual settle time
+                time.sleep(REF_SETTLE_S)
+                rig.spectrum(1)
+                after_ref = False
             s = rig.spectrum(avg, settle=True)
             data.append(s)
             ctx.data("phasecal_row", (mask, i, len(levels), int(lv), wl, s / np.where(refs[-1] > 0, refs[-1], np.nan)))

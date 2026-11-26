@@ -43,7 +43,7 @@ def main():
 
     from pulseshaping.amplitude import plot_result, shape_spectrum
 
-    out = Path(__file__).resolve().parents[1] / "data" / "amplitude_shape" / datetime.now().strftime("%Y%m%d_%H%M%S")
+    out = Path(__file__).resolve().parents[1] / "data" / "amplitude_shape" / (datetime.now().strftime("%Y%m%d_%H%M%S") + ("_sim" if args.sim else ""))
     out.mkdir(parents=True, exist_ok=True)
     r = shape_spectrum(target_profile, exposure_ms=args.exposure, avg=args.avg, iters=args.iters,
                        leave_on=not args.no_show, sim=args.sim)

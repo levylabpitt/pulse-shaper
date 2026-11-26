@@ -42,13 +42,13 @@ def describe(system: System) -> dict:
     if st.get("slm"):
         ta, tb = st.get("temps", (np.nan, np.nan))
         mins = system.slm_minutes() or 0.0
-        warming = mins < WARMUP_MIN
         modes = "/".join("HI" if st["high"][m] else "LO" for m in "AB")
         temp = f"{np.nanmean([ta, tb]):.1f} °C" if np.isfinite([ta, tb]).any() else "– °C"
-        short = f"{temp} · {modes}" + (f" · warm-up {mins:.0f}/{WARMUP_MIN} min" if warming else "")
-        out["slm"] = ("error" if err else ("busy" if warming else "ok"), short,
+        short = f"{temp} · {modes} · connected {mins:.0f} min"
+        out["slm"] = ("error" if err else "ok", short,
                       f"{st.get('slm_info', {}).get('guid', '')} · {modes} · A {ta:.1f} °C, B {tb:.1f} °C · "
-                      f"{'warm-up ' if warming else 'on '}{mins:.0f} min" + (f"<br>{err}" if err else ""))
+                      f"connected to this GUI {mins:.0f} min ago (the SLM itself needs ≥{WARMUP_MIN} min "
+                      f"powered on before calibrating)" + (f"<br>{err}" if err else ""))
     else:
         out["slm"] = ("error" if err else "off", "off", "not connected" + (f"<br>{err}" if err else ""))
     # calibration
@@ -223,6 +223,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Pulse shaper" + (" (simulated)" if sim else ""))
         self.resize(1500, 920)
 
+        from . import system as _system
+        _system.SIM_SESSION = sim  # before the session log file is created
         self.log_panel = LogPanel()
         log.addHandler(self.log_panel.handler)
         fh = logging.FileHandler(session_dir() / f"session_{datetime.now():%H%M%S}.log", encoding="utf-8")
