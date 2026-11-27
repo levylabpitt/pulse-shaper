@@ -124,7 +124,9 @@ class SLMTab(QWidget):
         self.controls = [modes, whole, stripe, block, quick]
         lay = QHBoxLayout(self)
         lay.setContentsMargins(8, 8, 8, 8)
-        lay.addWidget(plots_and_controls(split, side_panel(modes, whole, stripe, block, quick, self.readout), 360))
+        self._build_extinction()
+        lay.addWidget(plots_and_controls(split, side_panel(self.ext_box, modes, whole, stripe, block, quick,
+                                                            self.readout), 360))
 
         # -- wiring
         self.whole_slider.valueChanged.connect(self.whole_level.setValue)
@@ -204,6 +206,96 @@ class SLMTab(QWidget):
     def _on_spectrum(self, wl, s) -> None:
         if self.isVisible():
             self.live_curve.setData(wl, s)
+            self._update_extinction(s)
+
+    # -- live extinction (polarizer alignment) -------------------------------------------------
+
+    def _build_extinction(self) -> None:
+        self.ext_ref = None
+        self.ext_best = 0.0
+        self.ext_value = QLabel("–")
+        self.ext_value.setStyleSheet(f"font-size: 22pt; font-weight: 600; color: {theme.TEXT};")
+        self.ext_detail = muted("1. Reference  2. Null  3. turn the polarizers for the highest number")
+        self.ext_ref_btn = QPushButton("1 · Take reference")
+        self.ext_ref_btn.setToolTip("Both masks HIGH / 4095 (nearly transparent): the 100 % level.")
+        self.ext_null_btn = QPushButton("2 · Find null")
+        self.ext_null_btn.setToolTip("A = 4095, sweep B for the darkest output, then hold it there.")
+        self.ext_b = ispin(0, MAX_LEVEL, 800, 10)
+        self.ext_set_btn = QPushButton("Set B")
+        self.ext_reset_btn = QPushButton("Reset best")
+        self.ext_box = QGroupBox("Extinction (polarizer alignment)")
+        g = QGridLayout(self.ext_box)
+        g.addWidget(self.ext_value, 0, 0, 1, 3)
+        g.addWidget(self.ext_detail, 1, 0, 1, 3)
+        g.addWidget(self.ext_ref_btn, 2, 0, 1, 3)
+        g.addWidget(self.ext_null_btn, 3, 0, 1, 3)
+        g.addWidget(QLabel("Null at B ="), 4, 0)
+        g.addWidget(self.ext_b, 4, 1)
+        g.addWidget(self.ext_set_btn, 4, 2)
+        g.addWidget(self.ext_reset_btn, 5, 0, 1, 3)
+        self.controls.append(self.ext_box)
+        self.ext_ref_btn.clicked.connect(self._ext_reference)
+        self.ext_null_btn.clicked.connect(self._ext_find_null)
+        self.ext_set_btn.clicked.connect(lambda: self._ext_set_null())
+        self.ext_reset_btn.clicked.connect(lambda: setattr(self, "ext_best", 0.0))
+
+    def _ext_reference(self) -> None:
+        def fn(hw, ctx):
+            for m in "AB":
+                hw.rig.set_mode(m, False)
+            return hw.rig.reference_hi(10)
+
+        def done(ref):
+            self.ext_ref = ref
+            self.ext_best = 0.0
+            log.info("Extinction reference taken (peak %.0f counts)", ref.max())
+        self.sys.run("Extinction reference", fn, on_done=done)
+
+    def _ext_set_null(self, b: int | None = None) -> None:
+        b = self.ext_b.value() if b is None else int(b)
+        def fn(hw, ctx):
+            for m in "AB":
+                hw.rig.set_mode(m, False)
+            hw.rig.set_levels(4095, b)
+        self.sys.run("Set null", fn, quiet=True)
+
+    def _ext_find_null(self) -> None:
+        ref = self.ext_ref
+        if ref is None:
+            log.warning("Take the extinction reference first")
+            return
+        band = ref > 0.2 * ref.max()
+
+        def fn(hw, ctx):
+            for m in "AB":
+                hw.rig.set_mode(m, False)
+            levels = np.arange(500, 1301, 25)
+            t = []
+            for i, b in enumerate(levels):
+                ctx.progress(i / len(levels), f"B = {b}")
+                hw.rig.set_levels(4095, b)
+                t.append(np.sum(hw.rig.spectrum(1, settle=True)[band]) / np.sum(ref[band]))
+            best = int(levels[int(np.argmin(t))])
+            hw.rig.set_levels(4095, best)
+            return best
+
+        def done(best):
+            self.ext_b.setValue(best)
+            log.info("Null found at B = %d", best)
+        self.sys.run("Find null", fn, on_done=done)
+
+    def _update_extinction(self, s) -> None:
+        ref = self.ext_ref
+        if ref is None or ref.shape != s.shape:
+            return
+        band = ref > 0.2 * ref.max()
+        leak = max(np.sum(s[band]) / np.sum(ref[band]), 1e-5)
+        ratio = 1 / leak
+        self.ext_best = max(self.ext_best, ratio)
+        color = theme.OK if ratio >= 100 else (theme.BUSY if ratio >= 50 else theme.ERROR)
+        self.ext_value.setStyleSheet(f"font-size: 22pt; font-weight: 600; color: {color};")
+        self.ext_value.setText(f"{ratio:.0f} : 1")
+        self.ext_detail.setText(f"leak {100 * leak:.2f} %  ·  best {self.ext_best:.0f} : 1")
 
     # -- actions -------------------------------------------------------------------------
 
